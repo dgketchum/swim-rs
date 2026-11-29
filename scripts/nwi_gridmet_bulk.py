@@ -151,7 +151,34 @@ def fetch_year(var, year, lats, lons, tmpdir):
             path.unlink()
 
 
-def fetch_elevation(lats, lons, tmpdir):
+def dem_cell_elevation(lats, lons, tif, n=5):
+    """Mean DEM elevation over each 1/24-degree gridMET cell, from an n x n sample.
+
+    Stand-in for the gridMET elevation grid, which northwestknowledge.net no
+    longer serves at ELEV_URL (HTTP 404 since at least 2026-11-21).
+    """
+    import rasterio
+    from pyproj import Transformer
+
+    half = 1.0 / 48.0
+    off = np.linspace(-half, half, n + 2)[1:-1]
+    dlat, dlon = np.meshgrid(off, off, indexing="ij")
+    plat = (np.asarray(lats)[:, None] + dlat.ravel()[None]).ravel()
+    plon = (np.asarray(lons)[:, None] + dlon.ravel()[None]).ravel()
+    with rasterio.open(tif) as src:
+        x, y = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True).transform(plon, plat)
+        vals = np.array([v[0] for v in src.sample(zip(x, y))], dtype=np.float64)
+        if src.nodata is not None:
+            vals[vals == src.nodata] = np.nan
+    elev = np.nanmean(vals.reshape(len(lats), n * n), axis=1)
+    if not np.isfinite(elev).all():
+        raise RuntimeError(f"{int((~np.isfinite(elev)).sum())} cell(s) outside {tif}")
+    return elev
+
+
+def fetch_elevation(lats, lons, tmpdir, elev_tif=None):
+    if elev_tif:
+        return dem_cell_elevation(lats, lons, elev_tif)
     path = Path(tmpdir) / "metdata_elevationdata.nc"
     _download(ELEV_URL, path)
     try:
@@ -165,7 +192,7 @@ def fetch_elevation(lats, lons, tmpdir):
             path.unlink()
 
 
-def assemble(cells, start, end, workers=8, tmpdir=None):
+def assemble(cells, start, end, workers=8, tmpdir=None, elev_tif=None):
     """Fetch every variable-year in parallel; return {GFID: DataFrame} in point-path order."""
     from swimrs.data_extraction.gridmet.gridmet import actual_vapor_pressure, air_pressure
 
@@ -181,7 +208,7 @@ def assemble(cells, start, end, workers=8, tmpdir=None):
     done, total = 0, len(tasks)
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=workers) as ex:
-        elev_fut = ex.submit(fetch_elevation, lats, lons, tmpdir)
+        elev_fut = ex.submit(fetch_elevation, lats, lons, tmpdir, elev_tif)
         futures = {ex.submit(fetch_year, v, y, lats, lons, tmpdir): (v, y) for v, y in tasks}
         for fut in as_completed(futures):
             var, year = futures[fut]
@@ -272,6 +299,12 @@ def main():
     )
     ap.add_argument("--overwrite", action="store_true", help="rewrite cells already present")
     ap.add_argument("--sweep-csv", default=None)
+    ap.add_argument(
+        "--elev-tif",
+        default=None,
+        help="DEM to average over each cell instead of downloading the gridMET elevation "
+        "grid (its URL returns 404)",
+    )
     args = ap.parse_args()
 
     if args.statewide and (args.fips or args.partitions):
@@ -302,7 +335,14 @@ def main():
     tmpdir = args.tmpdir or tempfile.mkdtemp(prefix="nwi_gridmet_bulk_")
     Path(tmpdir).mkdir(parents=True, exist_ok=True)
     try:
-        frames = assemble(cells, args.start, args.end, workers=args.workers, tmpdir=tmpdir)
+        frames = assemble(
+            cells,
+            args.start,
+            args.end,
+            workers=args.workers,
+            tmpdir=tmpdir,
+            elev_tif=args.elev_tif,
+        )
     finally:
         if not args.tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
